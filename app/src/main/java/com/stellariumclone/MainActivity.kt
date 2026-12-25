@@ -1,0 +1,449 @@
+package com.stellariumclone
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.LocationManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : Activity(), SensorEventListener {
+
+    private lateinit var sky: SkyView
+    private lateinit var timeLabel: TextView
+    private lateinit var locLabel: TextView
+    private lateinit var infoPanel: LinearLayout
+    private lateinit var infoText: TextView
+    private lateinit var searchBox: EditText
+    private lateinit var resultsBox: LinearLayout
+    private lateinit var speedBtn: Button
+    private lateinit var playBtn: Button
+    private val toggleBtns = HashMap<String, Button>()
+
+    private var simMs: Long = System.currentTimeMillis()
+    private var playing = false
+    private var speed = 60.0 // simulated seconds per real second
+    private var selected: SkyObj? = null
+    private var lastTick = System.currentTimeMillis()
+
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var tick: Runnable
+
+    private var sensorManager: SensorManager? = null
+    private var rotSensor: Sensor? = null
+    private var accelSensor: Sensor? = null
+    private var magSensor: Sensor? = null
+    private val accelVec = FloatArray(3); private var hasAccel = false
+    private val magVec = FloatArray(3); private var hasMag = false
+    private var lastSensorMs = 0L
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.statusBarColor = Color.rgb(6, 8, 20)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(6, 8, 20))
+        }
+
+        // --- top bar ---
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(4))
+        }
+        val title = TextView(this).apply {
+            text = "✦ Stellarium"
+            textSize = 19f; setTextColor(Color.rgb(255, 210, 110))
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        timeLabel = TextView(this).apply {
+            textSize = 13f; setTextColor(Color.rgb(205, 220, 255))
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        top.addView(title); top.addView(timeLabel)
+        root.addView(top)
+
+        val sub = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), 0, dp(10), dp(4))
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        locLabel = TextView(this).apply {
+            text = "Greenwich  51.48°N 0.00°"; textSize = 12f; setTextColor(Color.rgb(150, 170, 210))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val gpsBtn = makeBtn("📍 GPS")
+        gpsBtn.setOnClickListener { requestLocation() }
+        sub.addView(locLabel); sub.addView(gpsBtn)
+        root.addView(sub)
+
+        // --- search ---
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(2), dp(10), dp(6))
+        }
+        searchBox = EditText(this).apply {
+            hint = "Search star, planet, constellation, Messier…"
+            setHintTextColor(Color.rgb(120, 135, 170))
+            setTextColor(Color.WHITE); textSize = 14f
+            background = roundedBg(Color.rgb(18, 24, 46))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            isSingleLine = true
+        }
+        searchBox.setOnEditorActionListener { _, _, _ -> doSearch(); true }
+        val goBtn = makeBtn("Go")
+        goBtn.setOnClickListener { doSearch() }
+        searchRow.addView(searchBox); searchRow.addView(space(dp(6))); searchRow.addView(goBtn)
+        root.addView(searchRow)
+
+        resultsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, dp(10), dp(4))
+            visibility = View.GONE
+        }
+        root.addView(resultsBox)
+
+        // --- sky ---
+        sky = SkyView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        sky.onSelect = { obj ->
+            selected = obj
+            if (obj == null) infoPanel.visibility = View.GONE else updateInfo()
+        }
+        sky.onUserPan = { setToggle("Motion", false); sky.motionMode = false }
+        root.addView(sky)
+
+        // --- info panel ---
+        infoPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundedBg(Color.rgb(14, 18, 38))
+            setPadding(dp(12), dp(8), dp(8), dp(8))
+            visibility = View.GONE
+        }
+        infoText = TextView(this).apply {
+            textSize = 14f; setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val closeBtn = makeBtn("✕")
+        closeBtn.setOnClickListener { selected = null; sky.selected = null; infoPanel.visibility = View.GONE; sky.invalidate() }
+        infoPanel.addView(infoText); infoPanel.addView(closeBtn)
+        root.addView(infoPanel)
+
+        // --- time controls ---
+        val trow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(6), dp(8), dp(2))
+            gravity = Gravity.CENTER
+        }
+        fun tbtn(txt: String, act: () -> Unit): Button {
+            val b = makeBtn(txt); b.setOnClickListener { act() }; return b
+        }
+        trow.addView(tbtn("◀ 1h") { jumpHours(-1.0) })
+        playBtn = tbtn("▶") { playing = !playing; playBtn.text = if (playing) "⏸" else "▶"; lastTick = System.currentTimeMillis() }
+        trow.addView(space(dp(6))); trow.addView(playBtn)
+        trow.addView(space(dp(6)))
+        trow.addView(tbtn("1h ▶") { jumpHours(1.0) })
+        trow.addView(space(dp(6)))
+        trow.addView(tbtn("Now") { simMs = System.currentTimeMillis(); playing = false; playBtn.text = "▶"; speed = 60.0; speedBtn.text = "60×" })
+        trow.addView(space(dp(6)))
+        speedBtn = makeBtn("60×")
+        speedBtn.setOnClickListener {
+            speed = when (speed) { 60.0 -> 3600.0; 3600.0 -> 86400.0; else -> 60.0 }
+            speedBtn.text = when (speed) { 3600.0 -> "3600×"; 86400.0 -> "1day/s"; else -> "60×" }
+            if (!playing) { playing = true; playBtn.text = "⏸" }
+            lastTick = System.currentTimeMillis()
+        }
+        trow.addView(speedBtn)
+        root.addView(trow)
+
+        // --- toggles ---
+        val toggles = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(4), dp(8), dp(10))
+            gravity = Gravity.CENTER
+        }
+        val scroller = ScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val tNames = listOf("Constellations", "Labels", "Grid", "Messier", "Motion", "Night")
+        for ((i, n) in tNames.withIndex()) {
+            if (i > 0) toggles.addView(space(dp(6)))
+            val b = makeBtn(n); b.textSize = 12f
+            b.setOnClickListener { onToggle(n, b) }
+            toggleBtns[n] = b
+            toggles.addView(b)
+        }
+        scroller.addView(toggles)
+        root.addView(scroller)
+        setToggle("Constellations", true); setToggle("Labels", true); setToggle("Messier", true)
+
+        setContentView(root)
+
+        // load catalog off the first frame is fine (8874 lines, fast)
+        val cat = Catalog(); cat.load(this); sky.catalog = cat
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        rotSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        magSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+
+        tick = object : Runnable {
+            override fun run() {
+                val now = System.currentTimeMillis()
+                val dt = (now - lastTick) / 1000.0; lastTick = now
+                if (playing) simMs += (speed * dt * 1000).toLong()
+                sky.timeMs = simMs
+                val df = SimpleDateFormat("d MMM yyyy  HH:mm:ss", Locale.getDefault())
+                timeLabel.text = df.format(Date(simMs)) + if (playing) "  •  ${speedLabel()}" else ""
+                if (selected != null) updateInfo()
+                sky.invalidate()
+                handler.postDelayed(this, 250)
+            }
+        }
+        handler.post(tick)
+    }
+
+    private fun speedLabel(): String = when (speed) { 3600.0 -> "3600×"; 86400.0 -> "1 day/s"; else -> "60×" }
+
+    private fun jumpHours(h: Double) {
+        simMs += (h * 3600_000).toLong()
+        playing = false; playBtn.text = "▶"; lastTick = System.currentTimeMillis()
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun space(w: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(w, 1) }
+
+    private fun roundedBg(color: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(color); cornerRadius = dp(10).toFloat()
+            setStroke(dp(1), Color.rgb(45, 60, 105))
+        }
+    }
+
+    private fun makeBtn(txt: String): Button {
+        return Button(this).apply {
+            text = txt; textSize = 13f; setTextColor(Color.WHITE)
+            background = roundedBg(Color.rgb(24, 32, 62))
+            isAllCaps = false
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            minHeight = 0; minimumHeight = 0
+        }
+    }
+
+    private fun setToggle(name: String, on: Boolean) {
+        val b = toggleBtns[name] ?: return
+        b.background = roundedBg(if (on) Color.rgb(122, 88, 18) else Color.rgb(24, 32, 62))
+        b.setTextColor(if (on) Color.rgb(255, 220, 150) else Color.WHITE)
+    }
+
+    private fun isOn(name: String): Boolean {
+        val b = toggleBtns[name] ?: return false
+        return b.currentTextColor == Color.rgb(255, 220, 150)
+    }
+
+    private fun onToggle(name: String, btn: Button) {
+        val nowOn = !isOn(name)
+        setToggle(name, nowOn)
+        when (name) {
+            "Constellations" -> sky.showConstellations = nowOn
+            "Labels" -> sky.showLabels = nowOn
+            "Grid" -> sky.showGrid = nowOn
+            "Messier" -> sky.showMessier = nowOn
+            "Night" -> sky.nightMode = nowOn
+            "Motion" -> {
+                sky.motionMode = nowOn
+                if (nowOn && rotSensor == null && accelSensor == null)
+                    Toast.makeText(this, "No motion sensor on this device", Toast.LENGTH_SHORT).show()
+                if (nowOn) Toast.makeText(this, "Point your phone at the sky", Toast.LENGTH_SHORT).show()
+            }
+        }
+        sky.invalidate()
+    }
+
+    private fun updateInfo() {
+        val obj = selected ?: return
+        // live position for moving bodies
+        val jd = Astro.julianDate(simMs)
+        var ra = obj.raDeg; var dec = obj.decDeg; var mag = obj.mag; var extra = obj.detail
+        when (obj.kind) {
+            "Planet" -> Astro.planetPositions(jd).firstOrNull { it.name == obj.name }?.let {
+                ra = it.raDeg; dec = it.decDeg; mag = it.mag; extra = "Distance ${"%.2f".format(it.distAU)} AU from Earth"
+            }
+            "Sun" -> Astro.sunPos(jd).let { ra = it.raDeg; dec = it.decDeg; mag = it.mag }
+            "Moon" -> Astro.moonPos(jd).let { ra = it.raDeg; dec = it.decDeg; mag = it.mag; extra = "Illuminated ${"%.0f".format(it.illum.coerceIn(0.0,1.0)*100)}%" }
+        }
+        // keep sky reticle in sync for bodies
+        if (obj.kind == "Planet" || obj.kind == "Sun" || obj.kind == "Moon") {
+            selected = obj.copy(raDeg = ra, decDeg = dec, mag = mag)
+            sky.selected = selected
+        }
+        val aa = Astro.altAzDeg(ra, dec, jd, sky.latDeg, sky.lonDeg)
+        val altTxt = if (aa[0] >= 0) "${Astro.fmtAngle(aa[0])} ↑" else "${Astro.fmtAngle(-aa[0])} ↓ (below horizon)"
+        val sb = StringBuilder()
+        sb.append("${obj.name}"); if (obj.kind.isNotEmpty()) sb.append("  •  ${obj.kind}")
+        sb.append("\nMag ${"%.1f".format(mag)}   RA ${Astro.fmtRA(ra)}   Dec ${Astro.fmtDec(dec)}")
+        sb.append("\nAlt ${altTxt}   Az ${Astro.fmtAngle(aa[1])} ${Astro.compass(aa[1])}")
+        if (extra.isNotEmpty()) sb.append("\n$extra")
+        infoText.text = sb.toString()
+        infoPanel.visibility = View.VISIBLE
+    }
+
+    private fun doSearch() {
+        val q = searchBox.text.toString().trim().lowercase()
+        resultsBox.removeAllViews()
+        if (q.isEmpty()) { resultsBox.visibility = View.GONE; return }
+        val cat = sky.catalog ?: return
+        val jd = Astro.julianDate(simMs)
+        val results = ArrayList<Pair<String, () -> SkyObj>>()
+
+        for (p in Astro.planetPositions(jd)) if (p.name.lowercase().startsWith(q) || p.name.lowercase().contains(q))
+            results.add(p.name to { SkyObj(p.name, "Planet", p.raDeg, p.decDeg, p.mag, "Distance ${"%.2f".format(p.distAU)} AU") })
+        if ("sun".startsWith(q) || q == "sun") { val s = Astro.sunPos(jd); results.add("Sun" to { SkyObj("Sun", "Sun", s.raDeg, s.decDeg, s.mag, "") }) }
+        if ("moon".startsWith(q) || q == "moon") { val m = Astro.moonPos(jd); results.add("Moon" to { SkyObj("Moon", "Moon", m.raDeg, m.decDeg, m.mag, "Illuminated ${"%.0f".format(m.illum*100)}%") }) }
+        for (c in cat.constellations) if (c.name.lowercase().contains(q) || c.abbr.lowercase() == q)
+            results.add("${c.name} constellation" to { SkyObj(c.name, "Constellation", c.labelRa, c.labelDec, 0.0, "IAU constellation ${c.abbr}") })
+        for (d in cat.dsos) if (d.name.lowercase().contains(q))
+            results.add(d.name to { SkyObj(d.name, "Deep-sky object", d.raDeg, d.decDeg, d.mag, "${d.type} in ${d.cst}") })
+        for (s in cat.stars) {
+            if (results.size >= 40) break
+            if (s.name.isNotEmpty() && s.name.lowercase().startsWith(q))
+                results.add(s.name to { SkyObj(s.name, "Star", s.raDeg, s.decDeg, s.mag, "Constellation ${s.cst} • HIP ${s.hip}", s.hip) })
+        }
+        val shown = results.sortedBy { it.first.length }.take(8)
+        if (shown.isEmpty()) {
+            val tv = TextView(this).apply { text = "No matches for “${searchBox.text}”"; setTextColor(Color.rgb(170,180,210)); textSize = 13f }
+            resultsBox.addView(tv)
+        } else {
+            for ((label, make) in shown) {
+                val tv = TextView(this).apply {
+                    text = "  $label"; setTextColor(Color.rgb(200,225,255)); textSize = 15f
+                    setPadding(dp(6), dp(8), dp(6), dp(8))
+                    background = roundedBg(Color.rgb(18, 24, 46))
+                    val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    lp.bottomMargin = dp(4); layoutParams = lp
+                    setOnClickListener {
+                        val obj = make()
+                        sky.timeMs = simMs
+                        sky.centerOnRaDec(obj.raDeg, obj.decDeg)
+                        selected = obj; sky.selected = obj
+                        updateInfo()
+                        resultsBox.visibility = View.GONE
+                        searchBox.clearFocus()
+                    }
+                }
+                resultsBox.addView(tv)
+            }
+        }
+        resultsBox.visibility = View.VISIBLE
+    }
+
+    private fun requestLocation() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            applyLocation()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 42)
+        }
+    }
+
+    override fun onRequestPermissionsResult(req: Int, perms: Array<out String>, grants: IntArray) {
+        super.onRequestPermissionsResult(req, perms, grants)
+        if (req == 42) {
+            if (grants.isNotEmpty() && grants[0] == PackageManager.PERMISSION_GRANTED) applyLocation()
+            else Toast.makeText(this, "Location permission denied — using Greenwich", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun applyLocation() {
+        try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            var loc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+            if (loc == null) loc = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            if (loc != null) {
+                sky.latDeg = loc.latitude; sky.lonDeg = loc.longitude
+                val ns = if (loc.latitude >= 0) "N" else "S"; val ew = if (loc.longitude >= 0) "E" else "W"
+                locLabel.text = "%.2f°%s  %.2f°%s".format(kotlin.math.abs(loc.latitude), ns, kotlin.math.abs(loc.longitude), ew)
+                Toast.makeText(this, "Location updated", Toast.LENGTH_SHORT).show()
+            } else Toast.makeText(this, "No last-known location yet — enable GPS once", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Location unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val sm = sensorManager ?: return
+        rotSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        if (rotSensor == null) {
+            accelSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+            magSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager?.unregisterListener(this)
+    }
+
+    override fun onSensorChanged(ev: SensorEvent) {
+        if (!sky.motionMode) return
+        val now = System.currentTimeMillis()
+        if (now - lastSensorMs < 70) return
+        lastSensorMs = now
+        val r = FloatArray(9)
+        var ok = false
+        if (ev.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
+            SensorManager.getRotationMatrixFromVector(r, ev.values); ok = true
+        } else if (ev.sensor.type == Sensor.TYPE_ACCELEROMETER) {
+            System.arraycopy(ev.values, 0, accelVec, 0, 3); hasAccel = true
+        } else if (ev.sensor.type == Sensor.TYPE_MAGNETIC_FIELD) {
+            System.arraycopy(ev.values, 0, magVec, 0, 3); hasMag = true
+        }
+        if (!ok && hasAccel && hasMag) {
+            ok = SensorManager.getRotationMatrix(r, null, accelVec, magVec)
+        }
+        if (!ok) return
+        // camera/forward axis of device is -Z; world = R * (0,0,-1) = -(3rd column)
+        val vx = -r[2].toDouble(); val vy = -r[5].toDouble(); val vz = -r[8].toDouble()
+        val n = kotlin.math.sqrt(vx*vx + vy*vy + vz*vz)
+        if (n < 1e-6) return
+        val target = doubleArrayOf(vx/n, vy/n, vz/n)
+        val cur = sky.sensorCenter
+        if (cur == null) {
+            sky.sensorCenter = target
+        } else {
+            val a = 0.35
+            sky.sensorCenter = Astro.normalize(doubleArrayOf(
+                cur[0] + a * (target[0] - cur[0]),
+                cur[1] + a * (target[1] - cur[1]),
+                cur[2] + a * (target[2] - cur[2])))
+        }
+        sky.invalidate()
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+}
