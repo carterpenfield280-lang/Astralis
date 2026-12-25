@@ -5,6 +5,7 @@ import android.graphics.Color
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
 
 data class Star(val hip: Int, val raDeg: Double, val decDeg: Double, val mag: Double,
@@ -27,6 +28,8 @@ class Catalog {
     val constellations = ArrayList<Constellation>()
     /** Milky Way band points as equatorial unit vectors (sampled in SkyView init helper). */
     val milkyWay: List<DoubleArray> = buildMilkyWay()
+    /** Dark dust-lane points along the band (drawn as soft dark sprites over the glow). */
+    val milkyWayDust: List<DoubleArray> = buildMilkyWayDust()
 
     fun load(ctx: Context) {
         ctx.assets.open("stars.txt").use { input ->
@@ -89,39 +92,72 @@ class Catalog {
             return Color.rgb(r, g, b)
         }
 
-        /** Points along the galactic equator (Milky Way band), galactic -> equatorial. */
-        private fun buildMilkyWay(): List<DoubleArray> {
-            // Galactic north pole J2000: RA 192.8595, Dec +27.1284; l of north celestial pole 122.9320
+        /** Galactic basis in equatorial coords: (centre dir, l=90 dir, north gal pole). */
+        private fun galacticBasis(): Triple<DoubleArray, DoubleArray, DoubleArray> {
             val raP = 192.8595 * Astro.D2R; val decP = 27.1284 * Astro.D2R
-            val lOmega = 122.9320
-            val out = ArrayList<DoubleArray>()
-            var seed = 1234567L
+            val gp = doubleArrayOf(cos(decP) * cos(raP), cos(decP) * sin(raP), sin(decP))
+            val gcRa = 266.405 * Astro.D2R; val gcDec = -28.936175 * Astro.D2R
+            val gc = doubleArrayOf(cos(gcDec) * cos(gcRa), cos(gcDec) * sin(gcRa), sin(gcDec))
+            val tn = Astro.normalize(doubleArrayOf(
+                gp[1]*gc[2]-gp[2]*gc[1], gp[2]*gc[0]-gp[0]*gc[2], gp[0]*gc[1]-gp[1]*gc[0]))
+            return Triple(gc, tn, gp)
+        }
+
+        private fun galToEq(basis: Triple<DoubleArray, DoubleArray, DoubleArray>,
+                            lDeg: Double, bDeg: Double): DoubleArray {
+            val lr = lDeg * Astro.D2R; val br = bDeg * Astro.D2R
+            val v = DoubleArray(3) { i ->
+                basis.first[i] * cos(br) * cos(lr) + basis.second[i] * cos(br) * sin(lr) + basis.third[i] * sin(br)
+            }
+            return Astro.normalize(v)
+        }
+
+        private fun angDiff(a: Double, b: Double): Double {
+            var d = (a - b) % 360.0
+            if (d > 180.0) d -= 360.0
+            if (d < -180.0) d += 360.0
+            return d
+        }
+
+        private fun gauss(l: Double, centre: Double, sigma: Double): Double {
+            val d = angDiff(l, centre)
+            return exp(-(d * d) / (2 * sigma * sigma))
+        }
+
+        /** Milky Way glow points: density-weighted toward the galactic centre
+         *  (l~0, Sagittarius) and the Cygnus/Local-arm brightenings, with a
+         *  concentrated latitude profile. */
+        private fun buildMilkyWay(): List<DoubleArray> {
+            val basis = galacticBasis()
+            val out = ArrayList<DoubleArray>(800)
+            var seed = 987654321L
             fun rnd(): Double { seed = seed * 6364136223846793005L + 1442695040888963407L; return ((seed ushr 33) % 10000) / 10000.0 }
-            var l = 0.0
-            while (l < 360.0) {
-                for (k in -2..2) {
-                    val b = (rnd() - 0.5) * 14.0 + k * 3.0
-                    val lr = (l + (rnd() - 0.5) * 2.0) * Astro.D2R
-                    val br = b * Astro.D2R
-                    // galactic unit vector -> equatorial (standard rotation via pole & origin)
-                    val sinB = sin(br)
-                    val dec = Math.asin(sinB * sin(decP) + cos(br) * cos(decP) * cos(lr + lOmega * Astro.D2R)) // careful sign below
-                    // Use rotation matrix built from pole vectors instead (robust):
-                    val gp = doubleArrayOf(cos(decP) * cos(raP), cos(decP) * sin(raP), sin(decP)) // gal N pole in eq
-                    // galactic centre direction: RA 266.405, Dec -28.936175
-                    val gcRa = 266.405 * Astro.D2R; val gcDec = -28.936175 * Astro.D2R
-                    val gc = doubleArrayOf(cos(gcDec) * cos(gcRa), cos(gcDec) * sin(gcRa), sin(gcDec))
-                    // third axis = cross(pole, centre) gives l=90 direction
-                    val t = doubleArrayOf(
-                        gp[1]*gc[2]-gp[2]*gc[1], gp[2]*gc[0]-gp[0]*gc[2], gp[0]*gc[1]-gp[1]*gc[0])
-                    val tn = Astro.normalize(t)
-                    val v = DoubleArray(3) { i ->
-                        gc[i] * cos(br) * cos(lr) + tn[i] * cos(br) * sin(lr) + gp[i] * sin(br)
-                    }
-                    out.add(Astro.normalize(v))
-                    @Suppress("UNUSED_EXPRESSION") dec
-                }
-                l += 2.5
+            var guard = 0
+            while (out.size < 760 && guard++ < 30000) {
+                val l = rnd() * 360.0
+                val w = 0.30 + 1.15 * gauss(l, 0.0, 28.0) + 0.55 * gauss(l, 80.0, 16.0) + 0.45 * gauss(l, 245.0, 20.0)
+                if (rnd() * 1.9 > w) continue
+                val b = ((rnd() + rnd() + rnd()) / 3.0 - 0.5) * 2.0 * 8.0
+                out.add(galToEq(basis, l, b))
+            }
+            return out
+        }
+
+        /** Dark rift points: a wavy lane along the plane, strongest near the
+         *  galactic centre and the Cygnus rift (l~70). */
+        private fun buildMilkyWayDust(): List<DoubleArray> {
+            val basis = galacticBasis()
+            val out = ArrayList<DoubleArray>(360)
+            var seed = 192837465L
+            fun rnd(): Double { seed = seed * 6364136223846793005L + 1442695040888963407L; return ((seed ushr 33) % 10000) / 10000.0 }
+            var guard = 0
+            while (out.size < 340 && guard++ < 20000) {
+                val l = rnd() * 360.0
+                val w = 0.35 + 0.85 * gauss(l, 70.0, 35.0) + 0.95 * gauss(l, 0.0, 25.0)
+                if (rnd() * 1.65 > w) continue
+                val lane = 2.2 * sin(l * 3.0 * Astro.D2R)
+                val b = lane + (rnd() - 0.5) * 3.2
+                out.add(galToEq(basis, l, b))
             }
             return out
         }

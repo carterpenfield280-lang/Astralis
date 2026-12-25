@@ -67,6 +67,8 @@ class MainActivity : Activity(), SensorEventListener {
     private val magVec = FloatArray(3); private var hasMag = false
     private var lastSensorMs = 0L
     @Volatile private var downloadCancelled = false
+    private val lastR = FloatArray(9)
+    @Volatile private var hasR = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -148,7 +150,12 @@ class MainActivity : Activity(), SensorEventListener {
             selected = obj
             if (obj == null) infoPanel.visibility = View.GONE else updateInfo()
         }
-        sky.onUserPan = { setToggle("Motion", false); sky.motionMode = false }
+        sky.onUserPan = {
+            setToggle("Motion", false); sky.motionMode = false
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        loadCalibration()
+        sky.onCalibrateRequest = { calibratePointing() }
         root.addView(sky)
 
         // --- info panel ---
@@ -209,6 +216,12 @@ class MainActivity : Activity(), SensorEventListener {
             toggleBtns[n] = b
             toggles.addView(b)
         }
+        toggles.addView(space(dp(6)))
+        val calibrateBtn = makeBtn("⊹ Calibrate")
+        calibrateBtn.textSize = 12f
+        calibrateBtn.setOnClickListener { calibratePointing() }
+        calibrateBtn.setOnLongClickListener { resetCalibration(); true }
+        toggles.addView(calibrateBtn)
         scroller.addView(toggles)
         root.addView(scroller)
         setToggle("Constellations", true); setToggle("Labels", true); setToggle("Messier", true)
@@ -290,9 +303,13 @@ class MainActivity : Activity(), SensorEventListener {
             "Night" -> sky.nightMode = nowOn
             "Motion" -> {
                 sky.motionMode = nowOn
+                if (nowOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (nowOn && rotSensor == null && accelSensor == null)
                     Toast.makeText(this, "No motion sensor on this device", Toast.LENGTH_SHORT).show()
-                if (nowOn) Toast.makeText(this, "Point your phone at the sky", Toast.LENGTH_SHORT).show()
+                if (nowOn) Toast.makeText(this,
+                    "Motion on: select a target, point the scope at it, then double-tap the sky (or tap Calibrate)",
+                    Toast.LENGTH_LONG).show()
             }
         }
         sky.invalidate()
@@ -423,39 +440,112 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     override fun onSensorChanged(ev: SensorEvent) {
-        if (!sky.motionMode) return
-        val now = System.currentTimeMillis()
-        if (now - lastSensorMs < 70) return
-        lastSensorMs = now
+        // Always track the latest device orientation matrix: calibration needs
+        // it even while Motion mode is off.
         val r = FloatArray(9)
         var ok = false
-        if (ev.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
-            SensorManager.getRotationMatrixFromVector(r, ev.values); ok = true
-        } else if (ev.sensor.type == Sensor.TYPE_ACCELEROMETER) {
-            System.arraycopy(ev.values, 0, accelVec, 0, 3); hasAccel = true
-        } else if (ev.sensor.type == Sensor.TYPE_MAGNETIC_FIELD) {
-            System.arraycopy(ev.values, 0, magVec, 0, 3); hasMag = true
+        when (ev.sensor.type) {
+            Sensor.TYPE_ROTATION_VECTOR -> { SensorManager.getRotationMatrixFromVector(r, ev.values); ok = true }
+            Sensor.TYPE_ACCELEROMETER -> { System.arraycopy(ev.values, 0, accelVec, 0, 3); hasAccel = true }
+            Sensor.TYPE_MAGNETIC_FIELD -> { System.arraycopy(ev.values, 0, magVec, 0, 3); hasMag = true }
         }
         if (!ok && hasAccel && hasMag) {
             ok = SensorManager.getRotationMatrix(r, null, accelVec, magVec)
         }
         if (!ok) return
-        // camera/forward axis of device is -Z; world = R * (0,0,-1) = -(3rd column)
-        val vx = -r[2].toDouble(); val vy = -r[5].toDouble(); val vz = -r[8].toDouble()
-        val n = kotlin.math.sqrt(vx*vx + vy*vy + vz*vz)
+        System.arraycopy(r, 0, lastR, 0, 9); hasR = true
+
+        if (!sky.motionMode) return
+        val now = System.currentTimeMillis()
+        if (now - lastSensorMs < 50) return
+        lastSensorMs = now
+        // Pointing in world (E,N,U): R * T, where T is the device-frame pointing
+        // vector (default: out of the phone's back; Calibrate sets it for mounts).
+        val t = sky.motionDeviceVector
+        val wx = r[0] * t[0] + r[1] * t[1] + r[2] * t[2]
+        val wy = r[3] * t[0] + r[4] * t[1] + r[5] * t[2]
+        val wz = r[6] * t[0] + r[7] * t[1] + r[8] * t[2]
+        val n = kotlin.math.sqrt(wx * wx + wy * wy + wz * wz)
         if (n < 1e-6) return
-        val target = doubleArrayOf(vx/n, vy/n, vz/n)
+        val target = doubleArrayOf(wx / n, wy / n, wz / n)
         val cur = sky.sensorCenter
         if (cur == null) {
             sky.sensorCenter = target
         } else {
-            val a = 0.35
+            val a = 0.45
             sky.sensorCenter = Astro.normalize(doubleArrayOf(
                 cur[0] + a * (target[0] - cur[0]),
                 cur[1] + a * (target[1] - cur[1]),
                 cur[2] + a * (target[2] - cur[2])))
         }
         sky.invalidate()
+    }
+
+    // ---------- motion calibration (phone mounted on a telescope) ----------
+
+    private fun currentRaDec(obj: SkyObj, jd: Double): DoubleArray {
+        return when (obj.kind) {
+            "Planet" -> Astro.planetPositions(jd).firstOrNull { it.name == obj.name }
+                ?.let { doubleArrayOf(it.raDeg, it.decDeg) } ?: doubleArrayOf(obj.raDeg, obj.decDeg)
+            "Sun" -> { val s = Astro.sunPos(jd); doubleArrayOf(s.raDeg, s.decDeg) }
+            "Moon" -> { val m = Astro.moonPos(jd); doubleArrayOf(m.raDeg, m.decDeg) }
+            else -> doubleArrayOf(obj.raDeg, obj.decDeg)
+        }
+    }
+
+    /** Measure the fixed device-frame pointing vector T = R^T * W, where W is
+     *  the selected target's direction in the world. Works for any rigid mount
+     *  orientation (phone flat on the tube, screen sideways, upside down...).
+     *  Stored across launches. Long-press Calibrate resets it. */
+    private fun calibratePointing() {
+        val sel = selected
+        if (sel == null) {
+            Toast.makeText(this,
+                "Tap a bright star or planet first, point the scope at it, then tap Calibrate",
+                Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!hasR) {
+            Toast.makeText(this, "Waiting for motion sensors… move the phone a little", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val jd = Astro.julianDate(simMs)
+        val rd = currentRaDec(sel, jd)
+        val aa = Astro.altAzDeg(rd[0], rd[1], jd, sky.latDeg, sky.lonDeg)
+        if (aa[0] < 1.0) {
+            Toast.makeText(this, "${sel.name} is below the horizon", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val w = Astro.horizonVector(aa[0], aa[1])
+        val tx = lastR[0] * w[0] + lastR[3] * w[1] + lastR[6] * w[2]
+        val ty = lastR[1] * w[0] + lastR[4] * w[1] + lastR[7] * w[2]
+        val tz = lastR[2] * w[0] + lastR[5] * w[1] + lastR[8] * w[2]
+        sky.motionDeviceVector = Astro.normalize(doubleArrayOf(tx, ty, tz))
+        getSharedPreferences("sensor", Context.MODE_PRIVATE).edit()
+            .putFloat("tx", sky.motionDeviceVector[0].toFloat())
+            .putFloat("ty", sky.motionDeviceVector[1].toFloat())
+            .putFloat("tz", sky.motionDeviceVector[2].toFloat())
+            .apply()
+        Toast.makeText(this,
+            "Calibrated to ${sel.name} ✓ — the sky now follows where the scope points",
+            Toast.LENGTH_LONG).show()
+    }
+
+    private fun resetCalibration() {
+        sky.motionDeviceVector = doubleArrayOf(0.0, 0.0, -1.0)
+        getSharedPreferences("sensor", Context.MODE_PRIVATE).edit()
+            .remove("tx").remove("ty").remove("tz").apply()
+        Toast.makeText(this, "Calibration reset (pointing = out of phone's back)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun loadCalibration() {
+        val p = getSharedPreferences("sensor", Context.MODE_PRIVATE)
+        if (p.contains("tx")) {
+            sky.motionDeviceVector = Astro.normalize(doubleArrayOf(
+                p.getFloat("tx", 0f).toDouble(),
+                p.getFloat("ty", 0f).toDouble(),
+                p.getFloat("tz", -1f).toDouble()))
+        }
     }
 
     // ---------- in-app updater (GitHub Releases) ----------
