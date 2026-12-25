@@ -11,8 +11,8 @@ android {
         applicationId = "com.stellariumclone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4.0"
+        versionCode = 6
+        versionName = "1.5.0"
 
         // Repo the in-app updater checks for new Releases (override with
         // -PgithubOwner=... -PgithubRepo=... on the gradle command line).

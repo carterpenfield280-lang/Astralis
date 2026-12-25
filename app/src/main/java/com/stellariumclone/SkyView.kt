@@ -89,6 +89,12 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
         0f, 0.10f, 0f, 0f, 0f,
         0f, 0f, 0.06f, 0f, 0f,
         0f, 0f, 0f, 1f, 0f)))
+    /** Gentle contrast lift for the photographic sky texture. */
+    private val enhanceTexFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+        1.12f, 0f, 0f, 0f, -7f,
+        0f, 1.12f, 0f, 0f, -7f,
+        0f, 0f, 1.12f, 0f, -7f,
+        0f, 0f, 0f, 1f, 0f)))
     private val skyCols = 180
     private val skyRows = 90
     private val skyGrid: Pair<DoubleArray, FloatArray> = buildSkyGrid()
@@ -760,6 +766,39 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
         return (ch(24) shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
     }
 
+    /** Bilinear sample of an RGB_565 texture (channels expanded to 8-bit). */
+    private fun sampleTex565(tex: TexData565, uIn: Float, vIn: Float): Int {
+        val tw = tex.w; val th = tex.h
+        var u = uIn % 1f
+        if (u < 0f) u += 1f
+        val x = u * tw - 0.5f
+        val y = vIn.coerceIn(0f, 1f) * (th - 1)
+        val x0 = floor(x.toDouble()).toInt()
+        val y0 = floor(y.toDouble()).toInt()
+        val fx = (x - x0).coerceIn(0f, 1f)
+        val fy = (y - y0).coerceIn(0f, 1f)
+        val xa = ((x0 % tw) + tw) % tw
+        val xb = (xa + 1) % tw
+        val ya = y0.coerceIn(0, th - 1)
+        val yb = (y0 + 1).coerceIn(0, th - 1)
+        fun unpack(pixIdx: Int, channel: Int): Int {
+            val o = pixIdx * 2
+            val v = (tex.pix[o].toInt() and 0xFF) or ((tex.pix[o + 1].toInt() and 0xFF) shl 8)
+            return when (channel) {
+                0 -> { val r5 = (v ushr 11) and 31; (r5 shl 3) or (r5 ushr 2) }
+                1 -> { val g6 = (v ushr 5) and 63; (g6 shl 2) or (g6 ushr 4) }
+                else -> { val b5 = v and 31; (b5 shl 3) or (b5 ushr 2) }
+            }
+        }
+        fun ch(channel: Int): Int {
+            val c00 = unpack(ya * tw + xa, channel); val c10 = unpack(ya * tw + xb, channel)
+            val c01 = unpack(yb * tw + xa, channel); val c11 = unpack(yb * tw + xb, channel)
+            val v = (c00 * (1f - fx) + c10 * fx) * (1f - fy) + (c01 * (1f - fx) + c11 * fx) * fy
+            return (v + 0.5f).toInt().coerceIn(0, 255)
+        }
+        return (255 shl 24) or (ch(0) shl 16) or (ch(1) shl 8) or ch(2)
+    }
+
     private fun scaleRgb(c: Int, shade: Double): Int {
         fun s(shift: Int): Int = (((c ushr shift) and 0xFF) * shade).toInt().coerceIn(0, 255)
         return (Color.alpha(c) shl 24) or (s(16) shl 16) or (s(8) shl 8) or s(0)
@@ -793,7 +832,7 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
      * wherever they pass in front of the disc. Rendered at a capped size and
      * cached by the caller, so this runs only when zoom/rotation changes.
      */
-    private fun renderSphere(tex: TexData, ringTex: TexData?, renderRad: Float, extent: Float,
+    private fun renderSphere(tex: TexData565, ringTex: TexData?, renderRad: Float, extent: Float,
                              axisAng: Double, lonCenter: Double, latSubDeg: Double,
                              sunDir: DoubleArray, towardObs: DoubleArray, ambient: Double,
                              poleEq: DoubleArray): Bitmap {
@@ -826,7 +865,7 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
                     var u = (lon + 180.0) / 360.0
                     u -= floor(u)
                     val v = (90.0 - lat) / 180.0
-                    var tc = sampleTex(tex, u.toFloat(), v.toFloat())
+                    var tc = sampleTex565(tex, u.toFloat(), v.toFloat())
                     val nnx = nx * eX[0] + ny * eY[0] + nz * o[0]
                     val nny = nx * eX[1] + ny * eY[1] + nz * o[1]
                     val nnz = nx * eX[2] + ny * eY[2] + nz * o[2]
@@ -855,12 +894,22 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
         return bmp
     }
 
+    /** Geometric (x1.41) size buckets: a disc is re-rendered only when the
+     *  zoom crosses a bucket, then drawn scaled by at most that factor.
+     *  This keeps pinch zoom smooth at deep zoom (no per-frame re-renders). */
+    private fun snappedRadius(radPx: Float, cap: Float): Float {
+        val r = minOf(radPx, cap)
+        if (r <= 16f) return r
+        val level = floor(log10(r / 16.0) / 0.150515).toInt()
+        return minOf((16.0 * 10.0.pow(level * 0.150515)).toFloat(), cap)
+    }
+
     private fun texturedBodyDisc(name: String, radPx: Float, geocentricEq: DoubleArray,
                                  distAU: Double, sunPos: Astro.BodyPos, rot: Astro.Rot,
                                  ambient: Double): DiscCache? {
         val cat = catalog ?: return null
         val info = bodyInfo[name] ?: return null
-        val tex = cat.planetTex[name] ?: return null
+        val tex = cat.planetTex565(name) ?: return null
         val towardObs = Astro.normalize(doubleArrayOf(-geocentricEq[0], -geocentricEq[1], -geocentricEq[2]))
         val sunEq = Astro.eqVector(sunPos.raDeg, sunPos.decDeg)
         val jd = Astro.julianDate(timeMs)
@@ -890,8 +939,8 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
             poleH[0] * uVec[0] + poleH[1] * uVec[1] + poleH[2] * uVec[2])
         val latSubDeg = asin((poleEq[0] * towardObs[0] + poleEq[1] * towardObs[1] +
             poleEq[2] * towardObs[2]).coerceIn(-1.0, 1.0)) * Astro.R2D
-        val cap = if (name == "Saturn") 210f else 300f
-        val renderRad = if (radPx < cap) radPx else cap
+        val cap = if (name == "Saturn") 240f else 512f
+        val renderRad = snappedRadius(radPx, cap)
         val key = "${(renderRad / 4).toInt()}:${(lonCenter / 0.25).toInt()}:" +
             "${(axisAng / 0.02).toInt()}:${(latSubDeg / 0.25).toInt()}:${timeMs / 1800000L}"
         discCache[name]?.let { if (it.key == key) return it }
@@ -899,7 +948,8 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
         val bmp = renderSphere(tex, if (name == "Saturn") cat.planetTex["SaturnRing"] else null, renderRad, extent,
             axisAng, lonCenter, latSubDeg, sunDir, towardObs, ambient, poleEq)
         val cache = DiscCache(bmp, renderRad, key)
-        discCache[name] = cache
+        val old = discCache.put(name, cache)
+        if (old != null && old.bmp !== bmp) old.bmp.recycle()
         return cache
     }
 
@@ -951,7 +1001,7 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
             }
         }
         texPaint.alpha = (texAlpha * 255).toInt().coerceIn(0, 255)
-        texPaint.colorFilter = if (nightMode) nightTexFilter else null
+        texPaint.colorFilter = if (nightMode) nightTexFilter else enhanceTexFilter
         val src = FloatArray(6); val dst = FloatArray(6)
         for (r in 0 until rows) {
             for (c in 0 until cols) {

@@ -26,6 +26,10 @@ data class SkyObj(val name: String, val kind: String, val raDeg: Double, val dec
 /** Decoded texture pixels (row-major ARGB), kept instead of the Bitmap to save memory. */
 class TexData(val pix: IntArray, val w: Int, val h: Int)
 
+/** RGB_565 texture pixels (little-endian 16-bit per pixel): half the memory
+ *  of ARGB arrays, plenty for photographic surface maps. */
+class TexData565(val pix: ByteArray, val w: Int, val h: Int)
+
 class Catalog {
     val stars = ArrayList<Star>()
     val starByHip = HashMap<Int, Star>()
@@ -33,14 +37,19 @@ class Catalog {
     val constellations = ArrayList<Constellation>()
     /** Photographic all-sky texture (Mellinger panorama via NOAA SOS, galactic equirectangular). */
     var skyTexture: Bitmap? = null
-    /** Planet/Sun/Moon surface maps by body name, plus "SaturnRing". */
+    /** Small textures kept as ARGB arrays (currently only "SaturnRing"). */
     val planetTex = HashMap<String, TexData>()
+    private var appCtx: Context? = null
+    // Surface maps as RGB_565, loaded lazily on first zoomed view and
+    // LRU-evicted above ~48 MB retained (access-order LinkedHashMap).
+    private val tex565Cache = LinkedHashMap<String, TexData565>(16, 0.75f, true)
     /** Milky Way band points as equatorial unit vectors (sampled in SkyView init helper). */
     val milkyWay: List<DoubleArray> = buildMilkyWay()
     /** Dark dust-lane points along the band (drawn as soft dark sprites over the glow). */
     val milkyWayDust: List<DoubleArray> = buildMilkyWayDust()
 
     fun load(ctx: Context) {
+        appCtx = ctx.applicationContext
         ctx.assets.open("stars.txt").use { input ->
             BufferedReader(InputStreamReader(input, "UTF-8")).forEachLine { line ->
                 val p = line.split('\t')
@@ -93,19 +102,9 @@ class Catalog {
                 skyTexture = BitmapFactory.decodeStream(it)
             }
         } catch (e: Exception) { }
-        for (name in listOf("sun", "mercury", "venus", "mars", "jupiter", "saturn", "uranus", "neptune", "moon")) {
-            try {
-                ctx.assets.open("textures/$name.jpg").use { inp ->
-                    val bmp = BitmapFactory.decodeStream(inp)
-                    if (bmp != null) {
-                        val arr = IntArray(bmp.width * bmp.height)
-                        bmp.getPixels(arr, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                        planetTex[name.replaceFirstChar { it.uppercase() }] = TexData(arr, bmp.width, bmp.height)
-                        bmp.recycle()
-                    }
-                }
-            } catch (e: Exception) { }
-        }
+        // Pre-decode the bodies most often viewed zoomed-in (background thread
+        // here); the rest load lazily via planetTex565() under the memory cap.
+        planetTex565("Moon"); planetTex565("Jupiter"); planetTex565("Sun")
         try {
             ctx.assets.open("textures/saturn_ring.png").use { inp ->
                 val bmp = BitmapFactory.decodeStream(inp)
@@ -117,6 +116,38 @@ class Catalog {
                 }
             }
         } catch (e: Exception) { }
+    }
+
+    /** Lazy, memory-capped access to a body's surface map (RGB_565 bytes). */
+    @Synchronized
+    fun planetTex565(name: String): TexData565? {
+        tex565Cache[name]?.let { return it }
+        val ctx = appCtx ?: return null
+        return try {
+            val tex = ctx.assets.open("textures/${name.lowercase()}.jpg").use { inp ->
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val bmp = BitmapFactory.decodeStream(inp, null, opts) ?: return null
+                try {
+                    val bytes = ByteArray(bmp.width * bmp.height * 2)
+                    bmp.copyPixelsToBuffer(java.nio.ByteBuffer.wrap(bytes))
+                    TexData565(bytes, bmp.width, bmp.height)
+                } finally {
+                    bmp.recycle()
+                }
+            } ?: return null
+            tex565Cache[name] = tex
+            var total = tex565Cache.values.sumOf { it.pix.size }
+            val it = tex565Cache.entries.iterator()
+            while (total > 48_000_000 && it.hasNext()) {
+                val e = it.next()
+                if (e.key != name) { total -= e.value.pix.size; it.remove() }
+            }
+            tex
+        } catch (e: Exception) {
+            null
+        }
     }
 
     companion object {
