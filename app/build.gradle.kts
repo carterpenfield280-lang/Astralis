@@ -16,8 +16,8 @@ android {
 
         // Repo the in-app updater checks for new Releases (override with
         // -PgithubOwner=... -PgithubRepo=... on the gradle command line).
-        val ghOwner = (project.findProperty("githubOwner") as String?) ?: "YOUR_GITHUB_USERNAME"
-        val ghRepo = (project.findProperty("githubRepo") as String?) ?: "stellarium-clone"
+        val ghOwner = (project.findProperty("githubOwner") as String?) ?: "carterpenfield280-lang"
+        val ghRepo = (project.findProperty("githubRepo") as String?) ?: "Astralis"
         buildConfigField("String", "GITHUB_OWNER", "\"$ghOwner\"")
         buildConfigField("String", "GITHUB_REPO", "\"$ghRepo\"")
     }
