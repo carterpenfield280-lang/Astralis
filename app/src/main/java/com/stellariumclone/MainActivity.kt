@@ -2,8 +2,15 @@ package com.stellariumclone
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import java.io.File
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -22,6 +29,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -58,6 +66,7 @@ class MainActivity : Activity(), SensorEventListener {
     private val accelVec = FloatArray(3); private var hasAccel = false
     private val magVec = FloatArray(3); private var hasMag = false
     private var lastSensorMs = 0L
+    @Volatile private var downloadCancelled = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,7 +108,9 @@ class MainActivity : Activity(), SensorEventListener {
         }
         val gpsBtn = makeBtn("📍 GPS")
         gpsBtn.setOnClickListener { requestLocation() }
-        sub.addView(locLabel); sub.addView(gpsBtn)
+        val updateBtn = makeBtn("⬆ Update")
+        updateBtn.setOnClickListener { checkForUpdate(auto = false) }
+        sub.addView(locLabel); sub.addView(gpsBtn); sub.addView(space(dp(6))); sub.addView(updateBtn)
         root.addView(sub)
 
         // --- search ---
@@ -226,6 +237,8 @@ class MainActivity : Activity(), SensorEventListener {
             }
         }
         handler.post(tick)
+        // Quietly check once on launch; only interrupts if an update exists.
+        handler.postDelayed({ checkForUpdate(auto = true) }, 1500)
     }
 
     private fun speedLabel(): String = when (speed) { 3600.0 -> "3600×"; 86400.0 -> "1 day/s"; else -> "60×" }
@@ -443,6 +456,143 @@ class MainActivity : Activity(), SensorEventListener {
                 cur[2] + a * (target[2] - cur[2])))
         }
         sky.invalidate()
+    }
+
+    // ---------- in-app updater (GitHub Releases) ----------
+
+    private fun checkForUpdate(auto: Boolean) {
+        if (BuildConfig.GITHUB_OWNER.contains("YOUR_") || BuildConfig.GITHUB_REPO.isBlank()) {
+            if (!auto) Toast.makeText(this, "Updates not linked to a GitHub repo yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val progress: AlertDialog? = if (auto) null else AlertDialog.Builder(this)
+            .setTitle("Checking for updates")
+            .setMessage("Contacting GitHub Releases…")
+            .setCancelable(false)
+            .create().also { it.show() }
+        Thread {
+            try {
+                val info = Updater.fetchLatest(BuildConfig.GITHUB_OWNER, BuildConfig.GITHUB_REPO)
+                runOnUiThread {
+                    progress?.dismiss()
+                    when {
+                        info == null -> if (!auto)
+                            Toast.makeText(this, "No releases published yet", Toast.LENGTH_SHORT).show()
+                        !Updater.isNewer(info.version, BuildConfig.VERSION_NAME) -> if (!auto)
+                            Toast.makeText(this, "You're up to date (v${BuildConfig.VERSION_NAME})", Toast.LENGTH_SHORT).show()
+                        else -> showUpdateDialog(info)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    progress?.dismiss()
+                    if (!auto) Toast.makeText(this, "Update check failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun showUpdateDialog(info: Updater.ReleaseInfo) {
+        val notes = info.notes.trim()
+        val sizeTxt = if (info.sizeBytes > 0) "\n\nDownload size: ${"%.1f".format(info.sizeBytes / 1_000_000.0)} MB" else ""
+        val msg = "Version ${info.version} is available (you have v${BuildConfig.VERSION_NAME})." +
+            (if (notes.isNotEmpty()) "\n\n" + notes.take(600) else "") + sizeTxt
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Update available")
+            .setMessage(msg)
+            .setNegativeButton("Later", null)
+        if (info.apkUrl != null) {
+            builder.setPositiveButton("Update now") { _, _ -> startDownload(info) }
+        } else {
+            builder.setPositiveButton("Open releases page") { _, _ -> openReleasesPage(info) }
+        }
+        builder.show()
+    }
+
+    private fun startDownload(info: Updater.ReleaseInfo) {
+        val url = info.apkUrl ?: run { openReleasesPage(info); return }
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("Allow installs to update")
+                .setMessage("Android requires permission for this app to install updates. Allow “Install unknown apps” for Stellarium Clone, then tap Update again.")
+                .setPositiveButton("Open settings") { _, _ ->
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")))
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "Couldn't open settings: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("Later", null)
+                .show()
+            return
+        }
+        downloadCancelled = false
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; progress = 0
+        }
+        val pct = TextView(this).apply { text = "Downloading v${info.version}…"; setTextColor(Color.WHITE); textSize = 13f }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(bar); addView(pct)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Downloading update")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("Cancel") { _, _ -> downloadCancelled = true }
+            .create()
+        dialog.show()
+        val destFile = File(cacheDir, "updates/update.apk")
+        Thread {
+            var ok = false
+            var error: Exception? = null
+            try {
+                ok = Updater.download(url, destFile, { downloadCancelled }) { p ->
+                    runOnUiThread {
+                        if (p >= 0) { bar.progress = p; pct.text = "Downloading v${info.version}…  $p%" }
+                    }
+                }
+            } catch (e: Exception) {
+                error = e
+            }
+            runOnUiThread {
+                dialog.dismiss()
+                when {
+                    error != null -> Toast.makeText(this, "Download failed: ${error!!.message}", Toast.LENGTH_LONG).show()
+                    ok -> installApk(destFile)
+                    else -> {
+                        destFile.delete()
+                        Toast.makeText(this, "Download cancelled", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun installApk(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.provider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Couldn't open installer: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openReleasesPage(info: Updater.ReleaseInfo) {
+        val page = info.pageUrl.ifBlank {
+            "https://github.com/${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO}/releases"
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page)))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Couldn't open browser: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
