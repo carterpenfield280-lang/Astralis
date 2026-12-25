@@ -25,6 +25,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sin
@@ -88,8 +89,8 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
         0f, 0.10f, 0f, 0f, 0f,
         0f, 0f, 0.06f, 0f, 0f,
         0f, 0f, 0f, 1f, 0f)))
-    private val skyCols = 96
-    private val skyRows = 48
+    private val skyCols = 180
+    private val skyRows = 90
     private val skyGrid: Pair<DoubleArray, FloatArray> = buildSkyGrid()
 
     /** IAU pole (RA/Dec deg), prime-meridian W0 + rate (deg/day, epoch J2000),
@@ -231,8 +232,15 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
             sunAlt > -12.0 -> (0.35 + (-6.0 - sunAlt) / 6.0 * 0.65).toFloat()
             else -> 1f
         }
-        if (cat.skyTexture != null && texAlpha > 0.01f) {
-            drawSkyTexture(canvas, proj, rot, w, h, texAlpha)
+        // Fade the photographic texture out when zoomed in: at small fields
+        // its texels would be huge blurry blobs; the sharp catalog takes over.
+        val fovFade = when {
+            fovDeg >= 20f -> 1f
+            fovDeg <= 1f -> 0.12f
+            else -> (0.12 + 0.88 * (log10(fovDeg.toDouble()) / log10(20.0))).toFloat().coerceIn(0.12f, 1f)
+        }
+        if (cat.skyTexture != null && texAlpha * fovFade > 0.01f) {
+            drawSkyTexture(canvas, proj, rot, w, h, texAlpha * fovFade)
         } else if (starAlpha > 0.25f) {
             // Fallback: soft glow sprites along the band + dark dust-lane sprites.
             val glowSize = dp(34f)
@@ -708,6 +716,8 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
         var drawn = 0
         for (req in sorted) {
             if (drawn >= 130) break
+            // The selected-object label (priority 100) replaces the body's own label.
+            if (sel != null && req.text == sel.name && req.priority < 100) continue
             textPaint.textSize = dp(req.sizeDp)
             textPaint.alpha = 255
             val tw = textPaint.measureText(req.text)
@@ -886,7 +896,7 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
             "${(axisAng / 0.02).toInt()}:${(latSubDeg / 0.25).toInt()}:${timeMs / 1800000L}"
         discCache[name]?.let { if (it.key == key) return it }
         val extent = if (name == "Saturn") 2.35f else 1f
-        val bmp = renderSphere(tex, cat.planetTex["SaturnRing"], renderRad, extent,
+        val bmp = renderSphere(tex, if (name == "Saturn") cat.planetTex["SaturnRing"] else null, renderRad, extent,
             axisAng, lonCenter, latSubDeg, sunDir, towardObs, ambient, poleEq)
         val cache = DiscCache(bmp, renderRad, key)
         discCache[name] = cache
@@ -1270,7 +1280,10 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (ev.pointerCount == 2) pinchPrev = pointerDist(ev)
+                if (ev.pointerCount == 2) {
+                    pinchPrev = pointerDist(ev)
+                    lastX = ev.getX(0); lastY = ev.getY(0)
+                }
             }
             MotionEvent.ACTION_MOVE -> {
                 if (ev.pointerCount == 1) {
@@ -1281,13 +1294,30 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
                 } else if (ev.pointerCount == 2) {
                     val d = pointerDist(ev)
                     if (pinchPrev > 0f && d > 0f) {
-                        fovDeg = (fovDeg * pinchPrev / d).coerceIn(0.03f, 120f)
+                        // Zoom toward the pinch midpoint: the sky direction under
+                        // the fingers stays under the fingers.
+                        val mx = (ev.getX(0) + ev.getX(1)) / 2f
+                        val my = (ev.getY(0) + ev.getY(1)) / 2f
+                        if (!motionMode) {
+                            val dirMid = directionAtPixel(mx, my)
+                            fovDeg = (fovDeg * pinchPrev / d).coerceIn(0.03f, 120f)
+                            applyCenterForPixelDir(dirMid, mx, my)
+                        } else {
+                            fovDeg = (fovDeg * pinchPrev / d).coerceIn(0.03f, 120f)
+                        }
                     }
                     pinchPrev = d; moved += 50f
                 }
                 invalidate()
             }
-            MotionEvent.ACTION_POINTER_UP -> { if (ev.pointerCount <= 2) pinchPrev = 0f }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (ev.pointerCount <= 2) {
+                    pinchPrev = 0f
+                    // Re-anchor pan to the finger that stays down (no jump).
+                    val rem = if (ev.actionIndex == 0) 1 else 0
+                    if (ev.pointerCount > rem) { lastX = ev.getX(rem); lastY = ev.getY(rem) }
+                }
+            }
             MotionEvent.ACTION_UP -> {
                 if (moved < dp(12f) && System.currentTimeMillis() - downTime < 600) {
                     val nowTap = System.currentTimeMillis()
@@ -1302,6 +1332,41 @@ class SkyView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = nul
             }
         }
         return true
+    }
+
+    /** World (horizon ENU) direction under a screen pixel at the current centre/fov. */
+    private fun directionAtPixel(mx: Float, my: Float): DoubleArray {
+        val c = centerVector()
+        val azC = if (hypot(c[0], c[1]) > 1e-4) atan2(c[0], c[1]) else centerAzDeg * Astro.D2R
+        val r = doubleArrayOf(cos(azC), -sin(azC), 0.0)
+        val u = cross(r, c)
+        val focal = (height / 2.0) / tan(fovDeg * Astro.D2R / 2.0)
+        val tx = (mx - width / 2f) / focal
+        val ty = (height / 2f - my) / focal
+        return Astro.normalize(doubleArrayOf(
+            c[0] + tx * r[0] + ty * u[0],
+            c[1] + tx * r[1] + ty * u[1],
+            c[2] + tx * r[2] + ty * u[2]))
+    }
+
+    /** Move the centre so [dirMid] projects back to pixel (mx, my) at the new fov. */
+    private fun applyCenterForPixelDir(dirMid: DoubleArray, mx: Float, my: Float) {
+        if (motionMode || height == 0) return
+        var cen = centerVector()
+        val focal = (height / 2.0) / tan(fovDeg * Astro.D2R / 2.0)
+        val tx = (mx - width / 2f) / focal
+        val ty = (height / 2f - my) / focal
+        repeat(6) {
+            val azC = if (hypot(cen[0], cen[1]) > 1e-4) atan2(cen[0], cen[1]) else centerAzDeg * Astro.D2R
+            val r = doubleArrayOf(cos(azC), -sin(azC), 0.0)
+            val u = cross(r, cen)
+            cen = Astro.normalize(doubleArrayOf(
+                dirMid[0] - tx * r[0] - ty * u[0],
+                dirMid[1] - tx * r[1] - ty * u[1],
+                dirMid[2] - tx * r[2] - ty * u[2]))
+        }
+        val aa = Astro.altAzFromHorizon(cen)
+        setCenterAltAz(aa[0].coerceIn(-2.0, 89.0), aa[1])
     }
 
     private fun pointerDist(ev: MotionEvent): Float {
