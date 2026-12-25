@@ -8,12 +8,15 @@ Sources (downloaded into tools-data/):
  - modern_iau.json: Stellarium's IAU constellation line definitions (HIP ids).
    https://github.com/Stellarium/stellarium (skycultures/modern_iau)
  - messier.json: Messier catalogue (names, RA/Dec, mag, type).
+ - hyg_v38.csv.gz: HYG star database (CC BY-SA 4.0), Hipparcos-based deep
+   catalog to mag 12.5; downloaded from GitHub if missing (not committed).
+   bright.csv entries (richer names/colours) overlay HYG by HIP id.
 Outputs (app/src/main/assets/):
  - stars.txt:          hip<TAB>raDeg<TAB>decDeg<TAB>mag<TAB>bv<TAB>cst<TAB>name
  - constellations.txt: abbr<TAB>name<TAB>hip,hip,hip;hip,hip  (lines split by ';')
  - messier.txt:        name<TAB>raDeg<TAB>decDeg<TAB>mag<TAB>type<TAB>constellation
 """
-import csv, json, os, re, sys
+import csv, gzip, json, os, re, sys, urllib.request
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(BASE, "tools-data")
@@ -34,6 +37,38 @@ def num(s, default=0.0):
 
 # --- stars ---
 stars = {}  # hip -> line
+
+# Deep preseed from HYG (mag <= 12.5); bright.csv below overlays by HIP id.
+hyg_path = os.path.join(DATA, "hyg_v38.csv.gz")
+if not os.path.exists(hyg_path):
+    url = "https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/v3/hyg_v38.csv.gz"
+    print("downloading HYG catalog...")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(hyg_path, "wb") as f:
+        f.write(r.read())
+with gzip.open(hyg_path, "rt", encoding="utf-8", errors="ignore") as f:
+    for r in csv.DictReader(f):
+        try:
+            hip = int(r["hip"]) if (r.get("hip") or "").strip() else 0
+            ra = float(r["ra"]); dec = float(r["dec"]); mag = float(r["mag"])
+        except Exception:
+            continue
+        if hip == 0 or mag > 12.5 or not (-90 <= dec <= 90):
+            continue
+        bv = num(r.get("ci", ""), 0.65)
+        if bv == 0.0 and not (r.get("ci") or "").strip():
+            bv = 0.65
+        cst = (r.get("con") or "").strip()
+        name = (r.get("proper") or "").strip()
+        if not name:
+            bf = (r.get("bf") or "").strip()
+            if bf:
+                name = re.sub(r"^(\d+)([A-Z])", r"\1 \2", bf)
+            elif (r.get("bayer") or "").strip() and cst:
+                name = f"{r['bayer'].strip()} {cst}"
+        stars[hip] = (hip, ra, dec, mag, bv, cst, name)
+print(f"HYG preseed: {len(stars)}")
+
 rows = list(csv.DictReader(open(os.path.join(DATA, "bright.csv"), encoding="utf-8", errors="ignore"), delimiter=";"))
 for r in rows:
     try:
@@ -56,7 +91,9 @@ for r in rows:
     stars[hip] = (hip, ra, dec, mag, bv, cst, name)
 
 with open(os.path.join(OUT, "stars.txt"), "w", encoding="utf-8") as f:
-    for s in stars.values():
+    # Sorted by magnitude: the renderer breaks out of its loop at its limiting
+    # magnitude, so wide views only touch the bright head of the catalog.
+    for s in sorted(stars.values(), key=lambda s: s[3]):
         f.write("\t".join([str(s[0]), f"{s[1]:.5f}", f"{s[2]:.5f}", f"{s[3]:.2f}", f"{s[4]:.2f}", s[5], s[6]]) + "\n")
 print(f"stars: {len(stars)}")
 

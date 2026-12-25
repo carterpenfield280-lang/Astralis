@@ -28,6 +28,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -112,7 +114,10 @@ class MainActivity : Activity(), SensorEventListener {
         gpsBtn.setOnClickListener { requestLocation() }
         val updateBtn = makeBtn("⬆ Update")
         updateBtn.setOnClickListener { checkForUpdate(auto = false) }
+        val infoBtn = makeBtn("ⓘ")
+        infoBtn.setOnClickListener { showCredits() }
         sub.addView(locLabel); sub.addView(gpsBtn); sub.addView(space(dp(6))); sub.addView(updateBtn)
+        sub.addView(space(dp(6))); sub.addView(infoBtn)
         root.addView(sub)
 
         // --- search ---
@@ -144,7 +149,7 @@ class MainActivity : Activity(), SensorEventListener {
 
         // --- sky ---
         sky = SkyView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         sky.onSelect = { obj ->
             selected = obj
@@ -156,7 +161,29 @@ class MainActivity : Activity(), SensorEventListener {
         }
         loadCalibration()
         sky.onCalibrateRequest = { calibratePointing() }
-        root.addView(sky)
+        val skyFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        skyFrame.addView(sky)
+        val zoomCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun zbtn(txt: String, act: () -> Unit): Button {
+            val b = makeBtn(txt)
+            b.textSize = 16f
+            b.setPadding(dp(4), dp(4), dp(4), dp(4))
+            b.setOnClickListener { act() }
+            return b
+        }
+        zoomCol.addView(zbtn("+") { sky.fovDeg = (sky.fovDeg / 1.7f).coerceIn(0.03f, 120f); sky.invalidate() })
+        zoomCol.addView(space(dp(6)))
+        zoomCol.addView(zbtn("−") { sky.fovDeg = (sky.fovDeg * 1.7f).coerceIn(0.03f, 120f); sky.invalidate() })
+        zoomCol.addView(space(dp(6)))
+        zoomCol.addView(zbtn("⌂") { sky.fovDeg = 65f; sky.invalidate() })
+        val zlp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        zlp.gravity = Gravity.BOTTOM or Gravity.END
+        zlp.setMargins(0, 0, dp(8), dp(8))
+        zoomCol.layoutParams = zlp
+        skyFrame.addView(zoomCol)
+        root.addView(skyFrame)
 
         // --- info panel ---
         infoPanel = LinearLayout(this).apply {
@@ -207,7 +234,7 @@ class MainActivity : Activity(), SensorEventListener {
             setPadding(dp(8), dp(4), dp(8), dp(10))
             gravity = Gravity.CENTER
         }
-        val scroller = ScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val scroller = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val tNames = listOf("Constellations", "Labels", "Grid", "Messier", "Motion", "Night")
         for ((i, n) in tNames.withIndex()) {
             if (i > 0) toggles.addView(space(dp(6)))
@@ -228,8 +255,11 @@ class MainActivity : Activity(), SensorEventListener {
 
         setContentView(root)
 
-        // load catalog off the first frame is fine (8874 lines, fast)
-        val cat = Catalog(); cat.load(this); sky.catalog = cat
+        // 118k-star catalog + texture decode off the UI thread.
+        Thread {
+            val cat = Catalog(); cat.load(applicationContext)
+            runOnUiThread { sky.catalog = cat; sky.invalidate() }
+        }.start()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         rotSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
@@ -273,10 +303,10 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun makeBtn(txt: String): Button {
         return Button(this).apply {
-            text = txt; textSize = 13f; setTextColor(Color.WHITE)
+            text = txt; textSize = 12f; setTextColor(Color.WHITE)
             background = roundedBg(Color.rgb(24, 32, 62))
             isAllCaps = false
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             minHeight = 0; minimumHeight = 0
         }
     }
@@ -546,6 +576,17 @@ class MainActivity : Activity(), SensorEventListener {
                 p.getFloat("ty", 0f).toDouble(),
                 p.getFloat("tz", -1f).toDouble()))
         }
+    }
+
+    private fun showCredits() {
+        AlertDialog.Builder(this)
+            .setTitle("Astralis — data & textures")
+            .setMessage("Sky background: Axel Mellinger all-sky panorama via NOAA Science on a Sphere (real survey imagery, galactic coordinates).\n\n" +
+                "Planet, Sun and Moon maps: Solar System Scope surface textures, rendered as rotating textured spheres with IAU poles.\n\n" +
+                "Stars: HYG database (CC BY-SA 4.0, Hipparcos-based, to mag 12.5) merged with the Yale Bright Star Catalog.\n\n" +
+                "Constellation lines: Stellarium modern IAU definitions. Positions: NASA JPL planetary elements; lunar theory after Schlyter.")
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     // ---------- in-app updater (GitHub Releases) ----------

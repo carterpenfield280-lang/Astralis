@@ -10,3 +10,6 @@ captures/
 
 # Distribution APKs are published as GitHub Release assets, not committed
 *.apk
+
+# Downloaded by tools/generate_catalog.py when missing (13 MB source catalog)
+tools-data/hyg_v38.csv.gz

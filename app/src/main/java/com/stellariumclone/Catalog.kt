@@ -1,6 +1,8 @@
 package com.stellariumclone
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -21,11 +23,18 @@ data class Constellation(val abbr: String, val name: String,
 data class SkyObj(val name: String, val kind: String, val raDeg: Double, val decDeg: Double,
                   val mag: Double, val detail: String = "", val hip: Int = 0)
 
+/** Decoded texture pixels (row-major ARGB), kept instead of the Bitmap to save memory. */
+class TexData(val pix: IntArray, val w: Int, val h: Int)
+
 class Catalog {
     val stars = ArrayList<Star>()
     val starByHip = HashMap<Int, Star>()
     val dsos = ArrayList<Dso>()
     val constellations = ArrayList<Constellation>()
+    /** Photographic all-sky texture (Mellinger panorama via NOAA SOS, galactic equirectangular). */
+    var skyTexture: Bitmap? = null
+    /** Planet/Sun/Moon surface maps by body name, plus "SaturnRing". */
+    val planetTex = HashMap<String, TexData>()
     /** Milky Way band points as equatorial unit vectors (sampled in SkyView init helper). */
     val milkyWay: List<DoubleArray> = buildMilkyWay()
     /** Dark dust-lane points along the band (drawn as soft dark sprites over the glow). */
@@ -75,25 +84,58 @@ class Catalog {
                 dsos.add(Dso(p[0], ra, dec, p[3].toDoubleOrNull() ?: 9.0, p[4], p[5], v[0], v[1], v[2]))
             }
         }
+        loadTextures(ctx)
+    }
+
+    private fun loadTextures(ctx: Context) {
+        try {
+            ctx.assets.open("textures/sky_milkyway.jpg").use {
+                skyTexture = BitmapFactory.decodeStream(it)
+            }
+        } catch (e: Exception) { }
+        for (name in listOf("sun", "mercury", "venus", "mars", "jupiter", "saturn", "uranus", "neptune", "moon")) {
+            try {
+                ctx.assets.open("textures/$name.jpg").use { inp ->
+                    val bmp = BitmapFactory.decodeStream(inp)
+                    if (bmp != null) {
+                        val arr = IntArray(bmp.width * bmp.height)
+                        bmp.getPixels(arr, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                        planetTex[name.replaceFirstChar { it.uppercase() }] = TexData(arr, bmp.width, bmp.height)
+                        bmp.recycle()
+                    }
+                }
+            } catch (e: Exception) { }
+        }
+        try {
+            ctx.assets.open("textures/saturn_ring.png").use { inp ->
+                val bmp = BitmapFactory.decodeStream(inp)
+                if (bmp != null) {
+                    val arr = IntArray(bmp.width * bmp.height)
+                    bmp.getPixels(arr, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                    planetTex["SaturnRing"] = TexData(arr, bmp.width, bmp.height)
+                    bmp.recycle()
+                }
+            }
+        } catch (e: Exception) { }
     }
 
     companion object {
         fun bvColor(bv: Double): Int {
-            // crude blackbody-ish tint from B-V index
+            // Subtle blackbody tint from B-V: most stars are near-white.
             var r = 255; var g = 255; var b = 255
             when {
-                bv < 0.0 -> { r = 205; g = 220; b = 255 }
-                bv < 0.3 -> { r = 230; g = 238; b = 255 }
-                bv < 0.6 -> { r = 255; g = 246; b = 230 }
-                bv < 0.9 -> { r = 255; g = 232; b = 190 }
-                bv < 1.2 -> { r = 255; g = 205; b = 140 }
-                else -> { r = 255; g = 170; b = 110 }
+                bv < 0.0 -> { r = 188; g = 209; b = 255 }
+                bv < 0.3 -> { r = 214; g = 227; b = 255 }
+                bv < 0.6 -> { r = 255; g = 250; b = 240 }
+                bv < 0.9 -> { r = 255; g = 238; b = 201 }
+                bv < 1.2 -> { r = 255; g = 215; b = 162 }
+                else -> { r = 255; g = 182; b = 132 }
             }
             return Color.rgb(r, g, b)
         }
 
         /** Galactic basis in equatorial coords: (centre dir, l=90 dir, north gal pole). */
-        private fun galacticBasis(): Triple<DoubleArray, DoubleArray, DoubleArray> {
+        fun galacticBasis(): Triple<DoubleArray, DoubleArray, DoubleArray> {
             val raP = 192.8595 * Astro.D2R; val decP = 27.1284 * Astro.D2R
             val gp = doubleArrayOf(cos(decP) * cos(raP), cos(decP) * sin(raP), sin(decP))
             val gcRa = 266.405 * Astro.D2R; val gcDec = -28.936175 * Astro.D2R
@@ -103,7 +145,7 @@ class Catalog {
             return Triple(gc, tn, gp)
         }
 
-        private fun galToEq(basis: Triple<DoubleArray, DoubleArray, DoubleArray>,
+        fun galToEq(basis: Triple<DoubleArray, DoubleArray, DoubleArray>,
                             lDeg: Double, bDeg: Double): DoubleArray {
             val lr = lDeg * Astro.D2R; val br = bDeg * Astro.D2R
             val v = DoubleArray(3) { i ->
